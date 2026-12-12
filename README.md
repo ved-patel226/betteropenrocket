@@ -21,3 +21,7 @@ Plain "python -m http.server" will NOT work for OpenRocket: CheerpJ needs HTTP R
 Hosting on Vercel: import this repo at vercel.com/new (framework preset "Other").
 vercel.json + build.sh download the jar at build time, so it never goes in git.
 ```
+
+## GitHub Pages
+Settings → Pages → Source: **GitHub Actions**. Every push to `main` builds and deploys to
+https://ved-patel226.github.io/betteropenrocket/
