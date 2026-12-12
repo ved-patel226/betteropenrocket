@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rocket web</title>
+<link rel="stylesheet" href="lib/leaflet.css">
+<style>
+body{font:14px/1.4 system-ui,sans-serif;margin:0;padding:8px 12px 40px;max-width:1400px}
+h2{font-size:16px;margin:18px 0 6px;border-bottom:1px solid #ccc;padding-bottom:2px}
+.row{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin:5px 0}
+input[type=number]{width:90px}
+#jdisplay{width:100%;height:80vh;border:1px solid #999;display:none;margin-top:6px}
+#map{height:62vh;border:1px solid #999}
+#alt{width:100%;height:240px;border:1px solid #ccc;margin-top:6px}
+table{border-collapse:collapse;margin:6px 0}
+td,th{border:1px solid #ccc;padding:2px 6px;text-align:right;white-space:nowrap}
+th{background:#f2f2f2}td:first-child{text-align:left}
+.msg{color:#b00}.note{color:#555;font-size:12px}
+</style>
+</head>
+<body>
+
+<h2>1. OpenRocket 24.12 (runs in the browser via CheerpJ)</h2>
+<div class="row">
+  <button id="orStart">Start OpenRocket</button>
+  <label>Send an .ork to OpenRocket: <input type="file" id="orPut" accept=".ork,.rkt"></label>
+  <span id="orStatus" class="note"></span>
+</div>
+<div class="note">First start pulls the Java runtime and parts of the jar, so it's slow once, then cached.
+  3D view is off. Save designs under <b>/files/</b> (kept in this browser), or under <b>/files/downloads/</b> to download them to your computer.
+  When you save, keep simulation data on (the default) so section 2 can read the flight path.</div>
+<div id="jdisplay"></div>
+
+<h2>2. Flight path and landing on satellite imagery</h2>
+<div class="row">
+  <label>.ork file: <input type="file" id="orkFile" accept=".ork"></label>
+  <span>or from OpenRocket's storage: <input id="cjPath" value="/files/rocket.ork" size="26"> <button id="cjLoad">Load</button></span>
+</div>
+<div class="row">
+  <label>Simulation <select id="simSel"></select></label>
+  <label>Launch lat <input type="number" id="lat" step="0.00001"></label>
+  <label>lon <input type="number" id="lon" step="0.00001"></label>
+  <label><input type="checkbox" id="clickSet"> click map to move launch site</label>
+  <label><input type="checkbox" id="lockSite"> keep my launch site when loading files</label>
+</div>
+<div id="msg" class="msg"></div>
+<div id="map"></div>
+<div id="summary"></div>
+<canvas id="alt"></canvas>
+
+<h2>3. Landing dispersion (quick estimate)</h2>
+<div class="row">
+  <label><input type="radio" name="wsrc" value="fc" checked> Forecast wind (GFS 31-member ensemble via Open-Meteo) at
+    <input type="datetime-local" id="when"></label>
+</div>
+<div class="row">
+  <label><input type="radio" name="wsrc" value="man"> Manual 10 m wind</label>
+  <label><input type="number" id="wspd" value="4" step="0.5"> m/s</label>
+  <label>from <input type="number" id="wdir" value="270" step="5">°</label>
+  <label>± <input type="number" id="wsd" value="1.5" step="0.5"> m/s</label>
+  <label>± <input type="number" id="dsd" value="20" step="5">°</label>
+</div>
+<div class="row">
+  <label>Runs <input type="number" id="nruns" value="500" step="100"></label>
+  <label>Descent-rate spread ± <input type="number" id="kd" value="8">%</label>
+  <button id="runMC">Run</button> <button id="clearMC">Clear</button>
+  <span id="mcStatus" class="note"></span>
+</div>
+<div id="mcOut"></div>
+<p class="note">How the estimate works: it does not re-run OpenRocket 500 times. For each stage it takes the simulated apogee point,
+  adds a little ascent scatter (3% of apogee), then drifts it for the simulated descent time with a sampled wind
+  (ensemble member or your manual numbers, ±10% gust), scaled from 10 m to mid-descent height with a 1/7 power law,
+  and with the descent time varied by the spread above. Ellipses are 50 / 95 / 99% of a Gaussian fit to the landings.
+  Good for "will it land in the field"; for exact numbers, set the wind in OpenRocket and re-run.</p>
+
+<script src="lib/leaflet.js"></script>
+<script src="lib/fflate.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const R = 6371000, D2R = Math.PI / 180, FT = 3.28084;
+const COL = ['#ff3b30', '#ffd60a', '#30d158', '#64d2ff', '#bf5af2', '#ff9f0a'];
+let sims = [], cur = null, mcData = null;
+const store = { get(k) { try { return JSON.parse(localStorage.getItem('rw.' + k)); } catch (e) { return null; } },
+                set(k, v) { try { localStorage.setItem('rw.' + k, JSON.stringify(v)); } catch (e) {} } };
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const f0 = x => isFinite(x) ? Math.round(x).toLocaleString() : '–';
+const f1 = x => isFinite(x) ? x.toFixed(1) : '–';
+const msg = t => { $('msg').textContent = t || ''; };
+const gauss = () => { let u = 0; while (!u) u = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random()); };
+const argmax = a => a.reduce((bi, v, i) => v > a[bi] ? i : bi, 0);
+
+/* ---------------- 1. OpenRocket via CheerpJ ---------------- */
+const JAR = 'OpenRocket-24.12.jar';
+let cjReady = null;
+function loadScript(src) {
+  return new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src; s.onload = ok;
+    s.onerror = () => bad(new Error('could not load ' + src)); document.head.appendChild(s); });
+}
+function initCJ() {
+  if (!cjReady) cjReady = (async () => {
+    if (location.protocol === 'file:') throw new Error('open this page through serve.py (http://localhost:8080), not as a file');
+    await loadScript('https://cjrtnc.leaningtech.com/5.0/loader.js');
+    await cheerpjInit({ version: 17, javaProperties: ['openrocket.3d.disable=true'] });
+  })().catch(e => { cjReady = null; throw e; });
+  return cjReady;
+}
+$('orStart').onclick = async () => {
+  const st = $('orStatus'); $('orStart').disabled = true;
+  try {
+    st.textContent = 'Loading Java runtime…';
+    await initCJ();
+    const d = $('jdisplay'); d.style.display = 'block';
+    cheerpjCreateDisplay(-1, -1, d);
+    st.textContent = 'Starting OpenRocket (first launch can take a minute or two)…';
+    const dir = location.pathname.replace(/[^/]*$/, '');
+    cheerpjRunJar('/app' + dir + JAR).then(code => { st.textContent = 'OpenRocket exited (' + code + '). Reload to restart.'; });
+    setTimeout(() => { if (st.textContent.startsWith('Starting')) st.textContent = 'Running.'; }, 90000);
+  } catch (e) { st.textContent = 'Error: ' + e.message; $('orStart').disabled = false; }
+};
+$('orPut').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  loadOrk(bytes, f.name);
+  try {
+    await initCJ();
+    const p = '/str/' + f.name.replace(/[^\w.\- ]/g, '_');
+    cheerpOSAddStringFile(p, bytes);
+    $('orStatus').textContent = 'Added. In OpenRocket: File › Open, go to ' + p + ' (read-only; Save As to /files/).';
+  } catch (err) { $('orStatus').textContent = 'Error: ' + err.message; }
+};
+$('cjLoad').onclick = async () => {
+  const p = $('cjPath').value.trim();
+  try {
+    await initCJ();
+    const b = await cjFileBlob(p);
+    loadOrk(new Uint8Array(await b.arrayBuffer()), p);
+  } catch (e) { msg('Could not read ' + p + ': ' + (e.message || e)); }
+};
+
+/* ---------------- .ork parsing ---------------- */
+function orkText(bytes) {
+  let x = bytes;
+  if (x[0] === 0x50 && x[1] === 0x4b) {                    // zip (OpenRocket 15.03+)
+    const z = fflate.unzipSync(x, { filter: f => /\.(ork|rkt|xml)$/i.test(f.name) && !f.name.includes('/') });
+    const k = z['rocket.ork'] ? 'rocket.ork' : Object.keys(z)[0];
+    if (!k) throw new Error('no rocket.ork inside the zip');
+    x = z[k];
+  } else if (x[0] === 0x1f && x[1] === 0x8b) x = fflate.gunzipSync(x);   // old gzip format
+  return new TextDecoder().decode(x);
+}
+function parseSims(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror') || !doc.querySelector('openrocket')) throw new Error('not an OpenRocket file');
+  return [...doc.querySelectorAll('simulations > simulation')].map((s, i) => {
+    const c = s.querySelector('conditions');
+    const num = tag => { const e = c && c.querySelector(':scope > ' + tag); const v = e ? parseFloat(e.textContent) : NaN; return v; };
+    const nm = s.querySelector(':scope > name');
+    const sim = { name: nm ? nm.textContent : 'Simulation ' + (i + 1), status: s.getAttribute('status'),
+      lat: num('launchlatitude'), lon: num('launchlongitude'), branches: [], sum: {} };
+    const fd = s.querySelector(':scope > flightdata');
+    if (!fd) return sim;
+    for (const a of fd.attributes) sim.sum[a.name] = parseFloat(a.value);
+    for (const b of fd.querySelectorAll(':scope > databranch')) {
+      const types = (b.getAttribute('types') || '').split(',');
+      const col = n => types.indexOf(n);
+      const iT = col('Time'), iA = col('Altitude'), iE = col('Position East of launch'), iN = col('Position North of launch');
+      const iLa = col('Latitude'), iLo = col('Longitude');
+      if (iT < 0 || iA < 0 || ((iE < 0 || iN < 0) && (iLa < 0 || iLo < 0))) continue;
+      const br = { name: b.getAttribute('name') || 'Stage', t: [], h: [], e: [], n: [],
+        events: [...b.querySelectorAll(':scope > event')].map(ev => ({ t: +ev.getAttribute('time'), type: ev.getAttribute('type') })) };
+      let la0 = null, lo0 = null;
+      for (const d of b.querySelectorAll(':scope > datapoint')) {
+        const v = d.textContent.split(',').map(Number);
+        let E, N;
+        if (iE >= 0 && iN >= 0) { E = v[iE]; N = v[iN]; }
+        else {                                            // fall back to lat/lon columns (degrees)
+          if (la0 === null) { la0 = v[iLa]; lo0 = v[iLo]; }
+          N = (v[iLa] - la0) * D2R * R; E = (v[iLo] - lo0) * D2R * R * Math.cos(la0 * D2R);
+        }
+        if ([v[iT], v[iA], E, N].every(isFinite)) { br.t.push(v[iT]); br.h.push(v[iA]); br.e.push(E); br.n.push(N); }
+      }
+      if (br.t.length > 1) sim.branches.push(br);
+    }
+    return sim;
+  });
+}
+function loadOrk(bytes, label) {
+  msg(''); clearMC();
+  try { sims = parseSims(orkText(bytes)); }
+  catch (e) { sims = []; cur = null; $('simSel').innerHTML = ''; draw(); return msg(label + ': ' + e.message); }
+  if (!sims.length) { cur = null; draw(); return msg(label + ': no simulations in this file. Add one in OpenRocket, run it, save.'); }
+  $('simSel').innerHTML = sims.map((s, i) => `<option value="${i}">${esc(s.name)}${s.branches.length ? '' : ' (no flight data)'}</option>`).join('');
+  const first = sims.findIndex(s => s.branches.length);
+  $('simSel').value = String(Math.max(first, 0));
+  pickSim(true);
+}
+function pickSim(fit) {
+  cur = sims[+$('simSel').value] || null; clearMC();
+  if (!cur) return draw();
+  if (!cur.branches.length) { msg('"' + cur.name + '" has no saved flight data. Run it in OpenRocket and save with simulation data.'); return draw(); }
+  msg(cur.status && cur.status !== 'uptodate' ? 'Note: OpenRocket marked this simulation "' + cur.status + '"; the data may not match the current design.' : '');
+  if (!$('lockSite').checked && isFinite(cur.lat) && isFinite(cur.lon)) { $('lat').value = cur.lat; $('lon').value = cur.lon; }
+  draw(fit);
+}
+$('orkFile').onchange = async e => { const f = e.target.files[0]; if (f) loadOrk(new Uint8Array(await f.arrayBuffer()), f.name); };
+$('simSel').onchange = () => pickSim(true);
+
+/* ---------------- 2. Map ---------------- */
+const map = L.map('map', { preferCanvas: true });
+const sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom: 19, attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics' }).addTo(map);
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' });
+const labels = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 });
+L.control.layers({ Satellite: sat, Streets: osm }, { Labels: labels }).addTo(map);
+L.control.scale({ imperial: true }).addTo(map);
+const site0 = store.get('site');
+if (site0) { $('lat').value = site0[0]; $('lon').value = site0[1]; $('lockSite').checked = !!site0[2]; }
+map.setView(site0 ? [site0[0], site0[1]] : [39.5, -98.35], site0 ? 15 : 4);
+const pathLayer = L.featureGroup().addTo(map), mcLayer = L.featureGroup().addTo(map);
+
+function site() { const a = parseFloat($('lat').value), b = parseFloat($('lon').value); return isFinite(a) && isFinite(b) ? [a, b] : null; }
+function ll(E, N, s) { return [s[0] + N / R / D2R, s[1] + E / (R * Math.cos(s[0] * D2R)) / D2R]; }
+function saveSite() { const s = site(); if (s) store.set('site', [s[0], s[1], $('lockSite').checked]); }
+
+function draw(fit) {
+  pathLayer.clearLayers(); $('summary').innerHTML = ''; drawAlt();
+  const s = site();
+  if (!cur || !cur.branches.length) return;
+  if (!s) return msg('Enter a launch latitude and longitude.');
+  L.circleMarker(s, { radius: 7, color: '#fff', weight: 2, fillColor: '#000', fillOpacity: 1 }).bindTooltip('Launch').addTo(pathLayer);
+  const rows = cur.branches.map((b, k) => {
+    const c = COL[k % COL.length], pts = b.e.map((E, i) => ll(E, b.n[i], s)), last = pts.length - 1, im = argmax(b.h);
+    L.polyline(pts, { color: c, weight: 3 }).bindTooltip(b.name).addTo(pathLayer);
+    L.circleMarker(pts[im], { radius: 5, color: c, fillColor: c, fillOpacity: 1 }).bindTooltip(`${b.name} apogee ${f0(b.h[im])} m`).addTo(pathLayer);
+    const hit = b.events.some(e => e.type === 'groundhit');
+    const d = Math.hypot(b.e[last], b.n[last]), brg = (Math.atan2(b.e[last], b.n[last]) / D2R + 360) % 360;
+    L.circleMarker(pts[last], { radius: 8, color: '#fff', weight: 2, fillColor: c, fillOpacity: 1 })
+      .bindTooltip(`${b.name} lands ${f0(d)} m (${f0(d * FT)} ft) at ${f0(brg)}°`).addTo(pathLayer);
+    const ev = t => (b.events.find(e => e.type === t) || {}).t;
+    return `<tr><td><span style="color:${c}">■</span> ${esc(b.name)}</td><td>${f0(b.h[im])} / ${f0(b.h[im] * FT)}</td>
+      <td>${f1(b.t[im])}</td><td>${f1(b.t[last])}</td><td>${f0(d)} / ${f0(d * FT)}</td><td>${f0(brg)}°</td>
+      <td>${pts[last][0].toFixed(6)}, ${pts[last][1].toFixed(6)}</td><td>${hit ? 'yes' : 'no (sim ended early)'}</td>
+      <td>${f1(ev('recoverydevicedeployment'))}</td></tr>`;
+  });
+  const sm = cur.sum;
+  $('summary').innerHTML = `<table><tr><th>Stage</th><th>Apogee m / ft</th><th>t apogee s</th><th>Flight time s</th>
+    <th>Landing distance m / ft</th><th>Bearing</th><th>Landing lat, lon</th><th>Ground hit</th><th>First deploy s</th></tr>${rows.join('')}</table>
+    <div class="note">Max velocity ${f1(sm.maxvelocity)} m/s · max Mach ${isFinite(sm.maxmach) ? sm.maxmach.toFixed(2) : '–'} ·
+    off-rod ${f1(sm.launchrodvelocity)} m/s · ground hit ${f1(sm.groundhitvelocity)} m/s</div>`;
+  if (fit) map.fitBounds(pathLayer.getBounds().pad(0.3), { maxZoom: 17 });
+}
+['lat', 'lon'].forEach(id => $(id).addEventListener('change', () => { saveSite(); clearMC(); draw(true); }));
+$('lockSite').onchange = saveSite;
+map.on('click', e => {
+  if (!$('clickSet').checked) return;
+  $('lat').value = e.latlng.lat.toFixed(6); $('lon').value = e.latlng.lng.toFixed(6);
+  saveSite(); clearMC(); draw(false);
+});
+
+/* altitude vs time */
+function drawAlt() {
+  const cv = $('alt'), dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  g.font = '12px system-ui'; g.fillStyle = '#555';
+  if (!cur || !cur.branches.length) { g.fillText('Altitude vs time shows here after you load a simulation.', 10, 20); return; }
+  const tMax = Math.max(...cur.branches.map(b => b.t[b.t.length - 1])), hMax = Math.max(...cur.branches.map(b => Math.max(...b.h))) * 1.08;
+  const L0 = 52, B0 = 24, x = t => L0 + t / tMax * (W - L0 - 10), y = h => H - B0 - h / hMax * (H - B0 - 10);
+  const step = v => { const p = Math.pow(10, Math.floor(Math.log10(v / 5))); return [1, 2, 5, 10].map(m => m * p).find(s => v / s <= 6); };
+  g.strokeStyle = '#ddd'; g.lineWidth = 1;
+  const ht = step(hMax), tt = step(tMax);
+  for (let h = 0; h <= hMax; h += ht) { g.beginPath(); g.moveTo(L0, y(h)); g.lineTo(W - 10, y(h)); g.stroke(); g.fillText(Math.round(h) + ' m', 4, y(h) + 4); }
+  for (let t = 0; t <= tMax; t += tt) { g.fillText(t + ' s', x(t) - 8, H - 6); }
+  cur.branches.forEach((b, k) => {
+    g.strokeStyle = COL[k % COL.length]; g.lineWidth = 2; g.beginPath();
+    b.t.forEach((t, i) => i ? g.lineTo(x(t), y(b.h[i])) : g.moveTo(x(t), y(b.h[i]))); g.stroke();
+  });
+}
+new ResizeObserver(() => drawAlt()).observe($('alt'));
+
+/* ---------------- 3. Dispersion ---------------- */
+function clearMC() { mcLayer.clearLayers(); $('mcOut').innerHTML = ''; $('mcStatus').textContent = ''; }
+$('clearMC').onclick = clearMC;
+(() => {  // default launch time: tomorrow 10:00 local
+  const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(10, 0, 0, 0);
+  const p = n => String(n).padStart(2, '0');
+  $('when').value = store.get('when') || `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T10:00`;
+})();
+$('when').onchange = () => store.set('when', $('when').value);
+
+async function fetchEnsemble(s, whenStr) {
+  const t = new Date(whenStr);
+  if (isNaN(t)) throw new Error('pick a launch date and time');
+  const hr = new Date(Math.round(t.getTime() / 3600e3) * 3600e3).toISOString().slice(0, 13) + ':00';
+  const day = hr.slice(0, 10);
+  const get = async model => {
+    const u = `https://ensemble-api.open-meteo.com/v1/ensemble?latitude=${s[0].toFixed(4)}&longitude=${s[1].toFixed(4)}` +
+      `&hourly=wind_speed_10m,wind_direction_10m&models=${model}&wind_speed_unit=ms&timezone=GMT&start_date=${day}&end_date=${day}`;
+    const j = await (await fetch(u)).json();
+    if (j.error) throw new Error(j.reason || 'forecast error');
+    return j;
+  };
+  let j;
+  try { j = await get('gfs_seamless'); } catch (e) { j = await get('gfs025'); }
+  const Hh = j.hourly, i = Hh.time.indexOf(hr);
+  if (i < 0) throw new Error('no forecast for ' + hr + ' UTC');
+  const out = [];
+  for (const k of Object.keys(Hh)) if (k.startsWith('wind_speed_10m')) {
+    const sp = Hh[k][i], dr = (Hh[k.replace('wind_speed', 'wind_direction')] || [])[i];
+    if (sp != null && dr != null) out.push({ s: sp, d: dr });
+  }
+  if (!out.length) throw new Error('no wind data for that hour (the forecast reaches about 16 days out)');
+  return out;
+}
+
+$('runMC').onclick = async () => {
+  clearMC();
+  const st = $('mcStatus'), s = site();
+  if (!cur || !cur.branches.length) return st.textContent = 'Load a simulation with flight data first.';
+  if (!s) return st.textContent = 'Set the launch site first.';
+  const N = Math.min(5000, Math.max(20, +$('nruns').value || 500)), kd = (+$('kd').value || 0) / 100;
+  let sample, info;
+  try {
+    if (document.querySelector('[name=wsrc]:checked').value === 'fc') {
+      st.textContent = 'Fetching forecast…';
+      const ens = await fetchEnsemble(s, $('when').value);
+      const ms = ens.map(m => m.s), mean = ms.reduce((a, b) => a + b, 0) / ms.length;
+      info = `${ens.length} ensemble members for ${new Date($('when').value).toLocaleString()}: 10 m wind ${f1(Math.min(...ms))}–${f1(Math.max(...ms))} m/s (mean ${f1(mean)} m/s, ${f1(mean * 2.237)} mph).`;
+      sample = () => ens[Math.floor(Math.random() * ens.length)];
+    } else {
+      const sp = +$('wspd').value, dr = +$('wdir').value, ss = +$('wsd').value, ds = +$('dsd').value;
+      info = `Manual wind ${f1(sp)} ± ${f1(ss)} m/s from ${f0(dr)} ± ${f0(ds)}°.`;
+      sample = () => ({ s: Math.max(0, sp + gauss() * ss), d: dr + gauss() * ds });
+    }
+  } catch (e) { return st.textContent = 'Forecast failed: ' + e.message + '. Try manual wind.'; }
+
+  const cv = L.canvas({ padding: 0.5 }), rows = [];
+  cur.branches.forEach((b, k) => {
+    const im = argmax(b.h), last = b.t.length - 1, T = b.t[last] - b.t[im];
+    if (T < 1) return;
+    const c = COL[k % COL.length], scale = Math.pow(Math.max(b.h[im] / 2, 10) / 10, 1 / 7), sA = 0.03 * b.h[im];
+    const P = [];
+    for (let r = 0; r < N; r++) {
+      const w = sample(), sp = w.s * scale * (1 + 0.1 * gauss()), to = (w.d + 180) * D2R, kk = Math.max(0.5, 1 + gauss() * kd);
+      P.push([b.e[im] + gauss() * sA + sp * Math.sin(to) * T * kk, b.n[im] + gauss() * sA + sp * Math.cos(to) * T * kk]);
+    }
+    const mE = P.reduce((a, p) => a + p[0], 0) / N, mN = P.reduce((a, p) => a + p[1], 0) / N;
+    let a = 0, bb = 0, cc = 0;
+    for (const p of P) { const dx = p[0] - mE, dy = p[1] - mN; a += dx * dx; bb += dx * dy; cc += dy * dy; }
+    a /= N - 1; bb /= N - 1; cc /= N - 1;
+    const m = (a + cc) / 2, q = Math.sqrt(((a - cc) / 2) ** 2 + bb * bb), l1 = m + q, l2 = Math.max(m - q, 0), th = 0.5 * Math.atan2(2 * bb, a - cc);
+    for (const p of P) L.circleMarker(ll(p[0], p[1], s), { renderer: cv, radius: 2, stroke: false, fillColor: c, fillOpacity: 0.7 }).addTo(mcLayer);
+    const cells = [0.5, 0.95, 0.99].map((pr, j) => {
+      const r = Math.sqrt(-2 * Math.log(1 - pr)), A = r * Math.sqrt(l1), Bm = r * Math.sqrt(l2), poly = [];
+      let far = 0;
+      for (let i = 0; i < 72; i++) {
+        const f = i / 72 * 2 * Math.PI, x = A * Math.cos(f), y = Bm * Math.sin(f);
+        const E = mE + x * Math.cos(th) - y * Math.sin(th), Nn = mN + x * Math.sin(th) + y * Math.cos(th);
+        far = Math.max(far, Math.hypot(E, Nn)); poly.push(ll(E, Nn, s));
+      }
+      L.polygon(poly, { color: c, weight: [2.5, 2, 1.5][j], dashArray: [null, '6 4', '2 4'][j], fill: false })
+        .bindTooltip(`${b.name} ${pr * 100}%`).addTo(mcLayer);
+      return `<td>${f0(2 * A)} × ${f0(2 * Bm)}</td>` + (j === 2 ? `<td>${f0(far)} / ${f0(far * FT)}</td>` : '');
+    });
+    const md = Math.hypot(mE, mN), mb = (Math.atan2(mE, mN) / D2R + 360) % 360;
+    rows.push(`<tr><td><span style="color:${c}">■</span> ${esc(b.name)}</td><td>${f0(md)} / ${f0(md * FT)} at ${f0(mb)}°</td>${cells.join('')}</tr>`);
+  });
+  if (!rows.length) return st.textContent = 'No descent phase found in this simulation.';
+  $('mcOut').innerHTML = `<div class="note">${esc(info)} ${N} runs per stage.</div>
+    <table><tr><th>Stage</th><th>Mean landing m / ft</th><th>50% ellipse m</th><th>95% ellipse m</th><th>99% ellipse m</th><th>99% farthest from pad m / ft</th></tr>${rows.join('')}</table>
+    <div class="note">Ellipse sizes are full length × width. Solid = 50%, dashed = 95%, dotted = 99%.</div>`;
+  st.textContent = '';
+  map.fitBounds(L.featureGroup([pathLayer, mcLayer]).getBounds().pad(0.15), { maxZoom: 17 });
+};
+}
+</script>
+</body>
+</html>
